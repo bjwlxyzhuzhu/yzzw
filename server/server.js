@@ -1,7 +1,7 @@
 // HTTP server: static front-ends + JSON API. Access control is enforced here (server side), never by page routing.
 import { createServer } from 'node:http';
 import { readFileSync, existsSync, statSync, mkdirSync } from 'node:fs';
-import { join, extname, normalize, dirname, resolve } from 'node:path';
+import { join, extname, normalize, dirname, resolve, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { openDb, one, all, run, now, tx, fail, check, getSetting, setSetting, audit, json, HttpError, id } from './db.js';
@@ -309,8 +309,9 @@ export function createApp({ dataDir = process.env.YANZHI_DATA_DIR || join(ROOT, 
     res.setHeader('referrer-policy', 'same-origin');
     res.setHeader('x-frame-options', 'DENY');
     res.setHeader('content-security-policy', "default-src 'self'; img-src 'self' data: https://d2ol7oe51mr4n9.cloudfront.net; media-src 'self' https://d8j0ntlcm91z4.cloudfront.net; font-src 'self' https://fonts.gstatic.com; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-    const url = new URL(req.url, 'http://local');
     try {
+      // 解析须在 try 内：无效的请求地址会抛异常，在外面会使整个进程退出
+      let url; try { url = new URL(req.url, 'http://local'); } catch { fail(400, 'bad_url', '请求地址无效'); }
       if (!url.pathname.startsWith('/api/')) { let pth = url.pathname; try { pth = decodeURIComponent(pth); } catch { /* keep raw */ } return serveStatic(pth, res); }
       const r = routes.find((x) => x.method === req.method && x.re.test(url.pathname));
       if (!r) fail(404, 'not_found', '接口不存在');
@@ -319,14 +320,16 @@ export function createApp({ dataDir = process.env.YANZHI_DATA_DIR || join(ROOT, 
         check(req.headers['x-yz-csrf'] === '1', 403, 'csrf', '请求来源校验失败');
         const origin = req.headers.origin; if (origin) check(new URL(origin).host === req.headers.host, 403, 'csrf', '跨站请求被拒绝');
       }
-      const cookies = Object.fromEntries(String(req.headers.cookie || '').split(/;\s*/).filter(Boolean).map((c) => { const i = c.indexOf('='); return [c.slice(0, i), decodeURIComponent(c.slice(i + 1))]; }));
+      const cookies = Object.fromEntries(String(req.headers.cookie || '').split(/;\s*/).filter(Boolean).map((c) => { const i = c.indexOf('='); return [c.slice(0, i), safeDecode(c.slice(i + 1)) ?? c.slice(i + 1)]; }));
       let user = null;
       if (r.scope !== 'public') {
         user = auth.sessionUser(db, cookies[COOKIE[r.scope]], r.scope);
         if (!user) fail(401, 'unauthenticated', r.scope === 'admin' ? '请以管理员身份登录' : '请先登录');
         if (user.must_change_password && !/\/password$|\/me$|\/logout$/.test(url.pathname)) fail(403, 'must_change_password', '首次登录请先修改密码');
       }
-      const m = url.pathname.match(r.re); const params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
+      const m = url.pathname.match(r.re);
+      const params = {};
+      for (const [i, k] of r.keys.entries()) { const dec = safeDecode(m[i + 1]); if (dec === null) fail(400, 'bad_encoding', '请求路径包含无效的百分号编码'); params[k] = dec; }
       const body = req.method === 'GET' ? {} : await readJson(req, r.opts.limit || 2e6);
       const out = await r.handler({ req, res, user, body, params, query: Object.fromEntries(url.searchParams), cookies, reqId });
       if (out === STREAMED || res.writableEnded) return;
@@ -340,7 +343,10 @@ export function createApp({ dataDir = process.env.YANZHI_DATA_DIR || join(ROOT, 
   });
   const timer = setInterval(() => { try { runs.reconcile(db); } catch (e) { console.error('reconcile', e); } }, 5 * 60e3);
   timer.unref();
-  return { server, db, close: () => new Promise((r) => { clearInterval(timer); jobs.stopAllWorkers(db); server.close(() => { db.close(); r(); }); server.closeAllConnections?.(); }) };
+  let closing = null;
+  // 可重复调用：第二次 close() 返回同一个 Promise，不会再次关闭数据库而报错。
+  const close = () => (closing ??= new Promise((r) => { clearInterval(timer); jobs.stopAllWorkers(db); server.close(() => { db.close(); r(); }); server.closeAllConnections?.(); }));
+  return { server, db, close };
 }
 
 const STREAMED = Symbol('streamed');
@@ -368,12 +374,21 @@ function readJson(req, limit) {
     req.on('error', reject);
   });
 }
+/** file 是否位于 root 之内。只用 startsWith 不够：名字以 root 开头的同级目录（如 public-old）也会通过。 */
+function insideRoot(root, file) {
+  const rel = relative(root, file);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+/** 解码百分号编码；格式无效时返回 null，不抛异常。 */
+function safeDecode(value) {
+  try { return decodeURIComponent(value); } catch { return null; }
+}
 function serveStatic(pathname, res) {
   let file;
   if (pathname === '/admin' || pathname.startsWith('/admin/')) file = join(PUBLIC, 'admin.html');
   else if (TEACHER_PAGES.includes(pathname)) file = join(PUBLIC, 'index.html');
   else if (pathname === MANUAL || pathname === `${MANUAL}/`) file = join(PUBLIC, 'manual', 'index.html');
-  else { file = normalize(join(PUBLIC, pathname)); if (!file.startsWith(PUBLIC)) return send(res, 403, { error: { code: 'forbidden' } }); }
+  else { file = normalize(join(PUBLIC, pathname)); if (!insideRoot(PUBLIC, file)) return send(res, 403, { error: { code: 'forbidden' } }); }
   // 品牌版本：Logo 等图片优先取 public/img/brand/<品牌>/ 下的同名文件
   if (BRAND && pathname.startsWith('/img/') && !pathname.startsWith('/img/brand/')) { const alt = join(PUBLIC, brandImage(pathname.slice(5))); if (existsSync(alt)) file = alt; }
   if (!existsSync(file) || !statSync(file).isFile()) return send(res, 404, { error: { code: 'not_found', message: '页面不存在' } });
