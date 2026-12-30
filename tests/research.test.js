@@ -129,3 +129,65 @@ test('V27 旧版本地数据迁移与坏备份恢复：不丢数据、不跨账�
   const rr = await t.post('/api/restore', { data: own, confirm_ownership: true });
   assert.equal(rr.data.inserted, 0);
 });
+
+test('回归：备份恢复不接受伪造列名（SQL 标识符注入防护）', async () => {
+  // A backup is user-supplied JSON. Row keys become INSERT column names, so a
+  // crafted key must never reach SQL text. We assert:
+  //   1. the restore succeeds (unknown columns are dropped, not fatal),
+  //   2. the legitimate columns in the same row still land,
+  //   3. the schema and the other tables are untouched,
+  //   4. a row missing a NOT NULL column yields a clear 400, not a 500.
+  const backup = (await t.get('/api/backup')).data;
+  const payload = JSON.parse(JSON.stringify(backup)); // { format, schema_version, data: {...} }
+  const now = new Date().toISOString();
+
+  const hostile = {
+    artifact_id: 'art_hostile_0001',
+    owner_id: 'someone_else',
+    lineage_id: 'lin_hostile_0001',
+    module: 'seminar',
+    type: 'legacy_plan',
+    title: '注入回归样本',
+    body: JSON.stringify({ course: {}, sections: [] }),
+    status: 'saved',
+    version: 1,
+    origin: 'manual',
+    reviewed_by_teacher: 0,
+    created_at: now,
+    updated_at: now,
+    saved_at: now,
+    // the attack: keys that would close the column list and append their own clause
+    'x") VALUES(1); DROP TABLE users;--': 'boom',
+    'body) VALUES(1);--': 'boom2',
+    unknown_future_column: 'v',
+  };
+  payload.data.artifacts.push(hostile);
+
+  const res = await t.post('/api/restore', { data: payload, confirm_ownership: true });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.ok(res.data.dropped_columns.includes('artifacts.x") VALUES(1); DROP TABLE users;--'), '伪列名被记录为已丢弃');
+  assert.ok(res.data.dropped_columns.includes('artifacts.unknown_future_column'), '未知列被记录');
+
+  // the row landed with its real columns
+  const rows = app.db.prepare("SELECT * FROM artifacts WHERE artifact_id=?").all('art_hostile_0001');
+  assert.equal(rows.length, 1, '合法列仍然写入');
+  assert.equal(rows[0].title, '注入回归样本');
+  assert.ok(rows[0].owner_id, 'owner 被强制归属当前账号');
+
+  // the schema is intact — users table still exists
+  const users = app.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='table' AND name='users'").get();
+  assert.equal(users.n, 1, 'users 表未被删除');
+
+  // and no column named after the fragment exists on any table
+  const cols = app.db.prepare('PRAGMA table_info(artifacts)').all().map((c) => c.name);
+  assert.ok(!cols.some((c) => c.includes('DROP')), '未注入新列');
+  assert.ok(!cols.includes('unknown_future_column'), '未知列被丢弃');
+
+  // an incomplete row is rejected with a helpful message rather than a 500
+  const broken = JSON.parse(JSON.stringify(backup));
+  broken.data.artifacts.push({ artifact_id: 'art_incomplete_0001', owner_id: 'x', module: 'seminar', type: 'legacy_plan', title: 't', body: '{}', status: 'saved', version: 1, created_at: now, updated_at: now });
+  const bad = await t.post('/api/restore', { data: broken, confirm_ownership: true });
+  assert.equal(bad.status, 400, '缺字段应返回 400 而不是 500');
+  assert.match(bad.data.error.message, /缺少必要字段/);
+  assert.equal(app.db.prepare("SELECT COUNT(*) n FROM artifacts WHERE artifact_id=?").get('art_incomplete_0001').n, 0, '失败不写入半条记录');
+});

@@ -346,6 +346,42 @@ export function planRestore(db, user, input) {
   return { ok: false, errors: ['无法识别的文件：既不是研思智境（原“研思智境”）v3 个人备份，也不是旧版本地数据'] };
 }
 
+/**
+ * Column whitelist for restore/migration INSERTs.
+ * Backup JSON is user-supplied, so its keys must never reach SQL text directly.
+ * We accept only columns that actually exist on the target table, and we build
+ * the statement from the schema order rather than from the payload order.
+ * Cached per (db, table): the schema is fixed for the life of the connection.
+ */
+const COLUMN_CACHE = new WeakMap();
+function tableInfo(db, table) {
+  let byTable = COLUMN_CACHE.get(db);
+  if (!byTable) { byTable = new Map(); COLUMN_CACHE.set(db, byTable); }
+  let info = byTable.get(table);
+  if (!info) {
+    const rows = all(db, `PRAGMA table_info("${table}")`);
+    info = { all: new Set(rows.map((c) => c.name)), required: rows.filter((c) => c.notnull && c.dflt_value === null && !c.pk).map((c) => c.name) };
+    byTable.set(table, info);
+  }
+  return info;
+}
+function tableColumns(db, table) { return tableInfo(db, table).all; }
+
+/**
+ * Build a parameterised INSERT for `table` from a payload row, keeping only
+ * column names that exist on the target table. Returns null when the row has
+ * no usable column, so callers can skip rather than emit invalid SQL.
+ */
+function insertRow(db, table, row) {
+  const info = tableInfo(db, table);
+  const cols = Object.keys(row).filter((c) => info.all.has(c));
+  if (!cols.length) return null;
+  const missing = info.required.filter((c) => !cols.includes(c));
+  if (missing.length) fail(400, 'invalid_backup', `备份缺少必要字段：${table}.${missing.join('、')}`);
+  const sql = `INSERT INTO "${table}"(${cols.map((c) => `"${c}"`).join(',')}) VALUES(${cols.map(() => '?').join(',')})`;
+  return { sql, values: cols.map((c) => row[c]) };
+}
+
 /** Restore/migrate atomically; any error rolls back everything (no partial overwrite). */
 export function restore(db, user, input, { confirm_ownership }) {
   check(confirm_ownership === true, 400, 'confirm_required', '请确认将这些历史数据归属到当前账号');
@@ -353,20 +389,41 @@ export function restore(db, user, input, { confirm_ownership }) {
   check(plan.ok, 400, 'invalid_backup', `备份校验失败：${plan.errors.join('；')}`);
   return tx(db, () => {
     let inserted = 0, skipped = 0;
+    const dropped = new Set();
     const put = (table, row) => {
       const pk = PK[table];
       if (pk && one(db, `SELECT 1 FROM ${table} WHERE ${pk}=?`, row[pk])) { skipped++; return; }
-      const cols = Object.keys(row);
-      run(db, `INSERT INTO ${table}(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`, ...cols.map((c) => row[c]));
+      const valid = tableColumns(db, table);
+      for (const c of Object.keys(row)) if (!valid.has(c)) dropped.add(`${table}.${c}`);
+      const stmt = insertRow(db, table, row);
+      if (!stmt) { skipped++; return; }
+      run(db, stmt.sql, ...stmt.values);
       inserted++;
     };
     if (plan.format === 'teacher_backup') {
       const d = input.data;
       const own = (r) => ({ ...r, owner_id: user.user_id });
       for (const t of ['materials', 'artifacts', 'runs', 'transfers', 'custom_modes', 'rubrics', 'ratings', ...STUDY_TABLES.filter((x) => x !== 'study_codes')]) for (const r of d[t] || []) put(t, own(r));
-      for (const r of d.study_codes || []) { if (one(db, 'SELECT 1 FROM study_codes WHERE codebook_id=? AND code=?', r.codebook_id, r.code)) { skipped++; continue; } const row = own(r), cols = Object.keys(row); run(db, `INSERT INTO study_codes(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`, ...cols.map((c) => row[c])); inserted++; }
+      for (const r of d.study_codes || []) {
+        if (one(db, 'SELECT 1 FROM study_codes WHERE codebook_id=? AND code=?', r.codebook_id, r.code)) { skipped++; continue; }
+        const row = own(r);
+        const valid = tableColumns(db, 'study_codes');
+        for (const c of Object.keys(row)) if (!valid.has(c)) dropped.add(`study_codes.${c}`);
+        const stmt = insertRow(db, 'study_codes', row);
+        if (!stmt) { skipped++; continue; }
+        run(db, stmt.sql, ...stmt.values);
+        inserted++;
+      }
       for (const t of ['agent_profiles', 'scheduler_decisions', 'challenges']) for (const r of d[t]) {
-        if (t === 'agent_profiles') { if (!one(db, 'SELECT 1 FROM agent_profiles WHERE run_id=? AND agent_id=?', r.run_id, r.agent_id)) { const cols = Object.keys(r); run(db, `INSERT INTO agent_profiles(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`, ...cols.map((c) => r[c])); inserted++; } else skipped++; }
+        if (t === 'agent_profiles') {
+          if (one(db, 'SELECT 1 FROM agent_profiles WHERE run_id=? AND agent_id=?', r.run_id, r.agent_id)) { skipped++; continue; }
+          const valid = tableColumns(db, 'agent_profiles');
+          for (const c of Object.keys(r)) if (!valid.has(c)) dropped.add(`agent_profiles.${c}`);
+          const stmt = insertRow(db, 'agent_profiles', r);
+          if (!stmt) { skipped++; continue; }
+          run(db, stmt.sql, ...stmt.values);
+          inserted++;
+        }
         else put(t, r);
       }
       for (const r of d.events) put('events', { ...r, owner_id: user.user_id });
@@ -395,7 +452,7 @@ export function restore(db, user, input, { confirm_ownership }) {
       for (const t of input.transfers) put('transfers', { transfer_id: L(t.transfer_id), owner_id: user.user_id, from_module: t.from_scene, to_module: t.to_scene, source_artifact_id: L(t.source_artifact_id), source_version: null, target_artifact_id: L(t.target_artifact_id), source_run_id: L(t.from_run_id),
         evidence_event_ids: JSON.stringify((t.selected_event_ids || []).map(L)), saved_draft_first: 0, idempotency_key: `legacy_${t.transfer_id}`, confirmed_by: user.pseudonym, created_at: t.time });
     }
-    audit(db, { actor: user, action: plan.format === 'teacher_backup' ? 'backup_restored' : 'legacy_migrated', target_type: 'user', target_id: user.user_id, detail: { inserted, skipped } });
-    return { inserted, skipped, format: plan.format };
+    audit(db, { actor: user, action: plan.format === 'teacher_backup' ? 'backup_restored' : 'legacy_migrated', target_type: 'user', target_id: user.user_id, detail: { inserted, skipped, dropped_columns: [...dropped].slice(0, 50) } });
+    return { inserted, skipped, format: plan.format, dropped_columns: [...dropped].slice(0, 50) };
   });
 }
