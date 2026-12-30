@@ -309,8 +309,9 @@ export function createApp({ dataDir = process.env.YANZHI_DATA_DIR || join(ROOT, 
     res.setHeader('referrer-policy', 'same-origin');
     res.setHeader('x-frame-options', 'DENY');
     res.setHeader('content-security-policy', "default-src 'self'; img-src 'self' data: https://d2ol7oe51mr4n9.cloudfront.net; media-src 'self' https://d8j0ntlcm91z4.cloudfront.net; font-src 'self' https://fonts.gstatic.com; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-    const url = new URL(req.url, 'http://local');
     try {
+      // 解析须在 try 内：无效的请求地址会抛异常，在外面会使整个进程退出
+      let url; try { url = new URL(req.url, 'http://local'); } catch { fail(400, 'bad_url', '请求地址无效'); }
       if (!url.pathname.startsWith('/api/')) { let pth = url.pathname; try { pth = decodeURIComponent(pth); } catch { /* keep raw */ } return serveStatic(pth, res); }
       const r = routes.find((x) => x.method === req.method && x.re.test(url.pathname));
       if (!r) fail(404, 'not_found', '接口不存在');

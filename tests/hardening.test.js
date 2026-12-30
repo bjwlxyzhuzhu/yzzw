@@ -2,6 +2,7 @@
 import { test, before, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { connect } from 'node:net';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startApp, client, seedUsers } from './helpers.js';
@@ -37,6 +38,15 @@ test('畸形百分号编码：路径返回 400，Cookie 不引起 500', async ()
   const cookie = Object.entries(t.jar).map(([k, v]) => `${k}=${v}`).join('; ');
   const r = await fetch(app.base + '/api/me', { headers: { cookie: `other=%E0%A4%A; ${cookie}`, 'x-yz-csrf': '1' } });
   assert.equal(r.status, 200, '其他 Cookie 格式无效时，不影响已登录的账号');
+});
+
+test('无效的请求地址：返回 400，服务继续运行', async () => {
+  const first = await new Promise((ok, no) => {
+    const s = connect(app.server.address().port, '127.0.0.1', () => s.write('GET // HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'));
+    let d = ''; s.on('data', (c) => { d += c; }); s.on('end', () => ok(d)); s.on('error', no);
+  });
+  assert.match(first, /^HTTP\/1\.1 400 /);
+  assert.equal((await t.get('/api/me')).status, 200);
 });
 
 test('关闭服务：close() 可以重复调用', async () => {
